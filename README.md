@@ -74,6 +74,7 @@ qmd get "docs/api-reference.md" --full
 Although the tool works perfectly fine when you just tell your agent to use it on the command line, it also exposes an MCP (Model Context Protocol) server for tighter integration.
 
 **Tools exposed:**
+
 - `query` — Search with typed sub-queries (`lex`/`vec`/`hyde`), combined via RRF + reranking
 - `get` — Retrieve a document by path or docid (with fuzzy matching suggestions)
 - `multi_get` — Batch retrieve by glob pattern, comma-separated list, or docids
@@ -128,10 +129,11 @@ qmd status                        # shows "MCP: running (PID ...)" when active
 ```
 
 The HTTP server exposes two endpoints:
+
 - `POST /mcp` — MCP Streamable HTTP (JSON responses, stateless)
 - `GET /health` — liveness check with uptime
 
-LLM models stay loaded in VRAM across requests. Embedding/reranking contexts are disposed after 5 min idle and transparently recreated on the next request (~1s penalty, models remain loaded).
+LLM models stay loaded in VRAM across requests. Embedding/reranking contexts are disposed after 5 min idle and transparently recreated on the next request (\~1s penalty, models remain loaded).
 
 Point any MCP client at `http://localhost:8181/mcp` to connect.
 
@@ -438,11 +440,11 @@ The SDK requires explicit `dbPath` — no defaults are assumed. This makes it sa
 
 ### Search Backends
 
-| Backend | Raw Score | Conversion | Range |
-|---------|-----------|------------|-------|
-| **FTS (BM25)** | SQLite FTS5 BM25 | `Math.abs(score)` | 0 to ~25+ |
-| **Vector** | Cosine distance | `1 / (1 + distance)` | 0.0 to 1.0 |
-| **Reranker** | LLM 0-10 rating | `score / 10` | 0.0 to 1.0 |
+| Backend        | Raw Score        | Conversion           | Range      |
+| -------------- | ---------------- | -------------------- | ---------- |
+| **FTS (BM25)** | SQLite FTS5 BM25 | `Math.abs(score)`    | 0 to \~25+ |
+| **Vector**     | Cosine distance  | `1 / (1 + distance)` | 0.0 to 1.0 |
+| **Reranker**   | LLM 0-10 rating  | `score / 10`         | 0.0 to 1.0 |
 
 ### Fusion Strategy
 
@@ -463,12 +465,12 @@ The `query` command uses **Reciprocal Rank Fusion (RRF)** with position-aware bl
 
 ### Score Interpretation
 
-| Score | Meaning |
-|-------|---------|
-| 0.8 - 1.0 | Highly relevant |
+| Score     | Meaning             |
+| --------- | ------------------- |
+| 0.8 - 1.0 | Highly relevant     |
 | 0.5 - 0.8 | Moderately relevant |
-| 0.2 - 0.5 | Somewhat relevant |
-| 0.0 - 0.2 | Low relevance |
+| 0.2 - 0.5 | Somewhat relevant   |
+| 0.0 - 0.2 | Low relevance       |
 
 ## Requirements
 
@@ -485,11 +487,11 @@ The `query` command uses **Reciprocal Rank Fusion (RRF)** with position-aware bl
 
 QMD uses three local GGUF models (auto-downloaded on first use):
 
-| Model | Purpose | Size |
-|-------|---------|------|
-| `embeddinggemma-300M-Q8_0` | Vector embeddings (default) | ~300MB |
-| `qwen3-reranker-0.6b-q8_0` | Re-ranking | ~640MB |
-| `qmd-query-expansion-1.7B-q4_k_m` | Query expansion (fine-tuned) | ~1.1GB |
+| Model                             | Purpose                      | Size    |
+| --------------------------------- | ---------------------------- | ------- |
+| `embeddinggemma-300M-Q8_0`        | Vector embeddings (default)  | \~300MB |
+| `qwen3-reranker-0.6b-q8_0`        | Re-ranking                   | \~640MB |
+| `qmd-query-expansion-1.7B-q4_k_m` | Query expansion (fine-tuned) | \~1.1GB |
 
 Models are downloaded from HuggingFace and cached in `~/.cache/qmd/models/`.
 
@@ -508,6 +510,7 @@ qmd embed -f
 ```
 
 Supported model families:
+
 - **embeddinggemma** (default) — English-optimized, small footprint
 - **Qwen3-Embedding** — Multilingual (119 languages including CJK), MTEB top-ranked
 
@@ -709,10 +712,10 @@ export QMD_EDITOR_URI="subl://open?url=file://{path}&line={line}"
 ```
 
 Template placeholders:
+
 - `{path}` absolute filesystem path (URI-encoded)
 - `{line}` 1-based line number
 - `{col}` or `{column}` 1-based column number
-
 - **Path**: Collection-relative path (e.g., `docs/guide.md`)
 - **Docid**: Short hash identifier (e.g., `#a1b2c3`) - use with `qmd get #a1b2c3`
 - **Title**: Extracted from document (first heading or filename)
@@ -794,8 +797,8 @@ llm_cache       -- Cached LLM responses (query expansion, rerank scores)
 
 ## Environment Variables
 
-| Variable | Default | Description |
-|----------|---------|-------------|
+| Variable         | Default    | Description              |
+| ---------------- | ---------- | ------------------------ |
 | `XDG_CACHE_HOME` | `~/.cache` | Cache directory location |
 
 ## How It Works
@@ -817,7 +820,7 @@ Collection ──► Glob Pattern ──► Markdown Files ──► Parse Title
 
 ### Embedding Flow
 
-Documents are chunked into ~900-token pieces with 15% overlap using smart boundary detection:
+Documents are chunked into \~900-token pieces with 15% overlap using smart boundary detection:
 
 ```
 Document ──► Smart Chunk (~900 tokens) ──► Format each chunk ──► node-llama-cpp ──► Store Vectors
@@ -835,19 +838,19 @@ Instead of cutting at hard token boundaries, QMD uses a scoring algorithm to fin
 
 **Break Point Scores:**
 
-| Pattern | Score | Description |
-|---------|-------|-------------|
-| `# Heading` | 100 | H1 - major section |
-| `## Heading` | 90 | H2 - subsection |
-| `### Heading` | 80 | H3 |
-| `#### Heading` | 70 | H4 |
-| `##### Heading` | 60 | H5 |
-| `###### Heading` | 50 | H6 |
-| ` ``` ` | 80 | Code block boundary |
-| `---` / `***` | 60 | Horizontal rule |
-| Blank line | 20 | Paragraph boundary |
-| `- item` / `1. item` | 5 | List item |
-| Line break | 1 | Minimal break |
+| Pattern              | Score | Description         |
+| -------------------- | ----- | ------------------- |
+| `# Heading`          | 100   | H1 - major section  |
+| `## Heading`         | 90    | H2 - subsection     |
+| `### Heading`        | 80    | H3                  |
+| `#### Heading`       | 70    | H4                  |
+| `##### Heading`      | 60    | H5                  |
+| `###### Heading`     | 50    | H6                  |
+| ` ``` `              | 80    | Code block boundary |
+| `---` / `***`        | 60    | Horizontal rule     |
+| Blank line           | 20    | Paragraph boundary  |
+| `- item` / `1. item` | 5     | List item           |
+| Line break           | 1     | Minimal break       |
 
 **Algorithm:**
 
@@ -856,7 +859,7 @@ Instead of cutting at hard token boundaries, QMD uses a scoring algorithm to fin
 3. Score each break point: `finalScore = baseScore × (1 - (distance/window)² × 0.7)`
 4. Cut at the highest-scoring break point
 
-The squared distance decay means a heading 200 tokens back (score ~30) still beats a simple line break at the target (score 1), but a closer heading wins over a distant one.
+The squared distance decay means a heading 200 tokens back (score \~30) still beats a simple line break at the target (score 1), but a closer heading wins over a distant one.
 
 **Code Fence Protection:** Break points inside code blocks are ignored—code stays together. If a code block exceeds the chunk size, it's kept whole when possible.
 
@@ -864,12 +867,12 @@ The squared distance decay means a heading 200 tokens back (score ~30) still bea
 
 For supported code files, QMD also parses the source with [tree-sitter](https://tree-sitter.github.io/) and adds AST-derived break points that are merged with the regex scores above:
 
-| AST Node | Score | Languages |
-|----------|-------|-----------|
-| Class / interface / struct / impl / trait | 100 | All |
-| Function / method | 90 | All |
-| Type alias / enum | 80 | All |
-| Import / use declaration | 60 | All |
+| AST Node                                  | Score | Languages |
+| ----------------------------------------- | ----- | --------- |
+| Class / interface / struct / impl / trait | 100   | All       |
+| Function / method                         | 90    | All       |
+| Type alias / enum                         | 80    | All       |
+| Import / use declaration                  | 60    | All       |
 
 Supported for `.ts`, `.tsx`, `.js`, `.jsx`, `.py`, `.go`, and `.rs` files. Enable with `--chunk-strategy auto`. Markdown and other file types always use regex chunking.
 

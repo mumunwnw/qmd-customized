@@ -66,6 +66,8 @@ import {
 } from "./store.js";
 import {
   LlamaCpp,
+  CompositeLLM,
+  createLLM,
 } from "./llm.js";
 import {
   setConfigSource,
@@ -365,14 +367,15 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
   }
   // else: DB-only mode — no external config, use existing store_collections
 
-  // Create a per-store LlamaCpp instance — lazy-loads models on first use,
+  // Create a per-store LLM instance — lazy-loads models on first use,
   // auto-unloads after 5 min inactivity to free VRAM.
-  const llm = new LlamaCpp({
-    embedModel: config?.models?.embed,
-    generateModel: config?.models?.generate,
-    rerankModel: config?.models?.rerank,
-    inactivityTimeoutMs: 5 * 60 * 1000,
-    disposeModelsOnInactivity: true,
+  // Supports remote embedding/reranking via YAML config or env vars.
+  const llm = createLLM({
+    models: config?.models,
+    llamaCppOptions: {
+      inactivityTimeoutMs: 5 * 60 * 1000,
+      disposeModelsOnInactivity: true,
+    },
   });
   internal.llm = llm;
 

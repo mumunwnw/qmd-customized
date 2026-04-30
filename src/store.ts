@@ -20,7 +20,9 @@ import { readFileSync, realpathSync, statSync, mkdirSync } from "node:fs";
 import fastGlob from "fast-glob";
 import {
   LlamaCpp,
+  CompositeLLM,
   getDefaultLlamaCpp,
+  getLocalLlamaCpp,
   formatQueryForEmbedding,
   formatDocForEmbedding,
   withLLMSessionForLlm,
@@ -62,7 +64,7 @@ export const CHUNK_WINDOW_CHARS = CHUNK_WINDOW_TOKENS * 4;  // 800 chars
  * Get the LlamaCpp instance for a store — prefers the store's own instance,
  * falls back to the global singleton.
  */
-function getLlm(store: Store): LlamaCpp {
+function getLlm(store: Store): LlamaCpp | CompositeLLM {
   return store.llm ?? getDefaultLlamaCpp();
 }
 
@@ -1087,8 +1089,8 @@ function ensureVecTableInternal(db: Database, dimensions: number): void {
 export type Store = {
   db: Database;
   dbPath: string;
-  /** Optional LlamaCpp instance for this store (overrides the global singleton) */
-  llm?: LlamaCpp;
+  /** Optional LLM instance for this store (overrides the global singleton) */
+  llm?: LlamaCpp | CompositeLLM;
   close: () => void;
   ensureVecTable: (dimensions: number) => void;
 
@@ -1411,7 +1413,6 @@ export async function generateEmbeddings(
   options?: EmbedOptions
 ): Promise<EmbedResult> {
   const db = store.db;
-  const model = options?.model ?? DEFAULT_EMBED_MODEL;
   const now = new Date().toISOString();
   const { maxDocsPerBatch, maxBatchBytes } = resolveEmbedOptions(options);
   const encoder = new TextEncoder();
@@ -1429,11 +1430,10 @@ export async function generateEmbeddings(
   const totalDocs = docsToEmbed.length;
   const startTime = Date.now();
 
-  // Use store's LlamaCpp or global singleton, wrapped in a session
   const llm = getLlm(store);
-  const embedModelUri = llm.embedModelName;
+  const effectiveModel = llm.embedModelName;
+  const shouldFormat = llm instanceof CompositeLLM ? llm.shouldFormatEmbeddingInput : (llm instanceof LlamaCpp ? llm.shouldFormatEmbeddingInput : true);
 
-  // Create a session manager for this llm instance
   const result = await withLLMSessionForLlm(llm, async (session) => {
     let chunksEmbedded = 0;
     let errors = 0;
@@ -1464,6 +1464,7 @@ export async function generateEmbeddings(
           doc.path,
           options?.chunkStrategy,
           session.signal,
+          llm,
         );
 
         for (let seq = 0; seq < chunks.length; seq++) {
@@ -1489,8 +1490,8 @@ export async function generateEmbeddings(
 
       if (!vectorTableInitialized) {
         const firstChunk = batchChunks[0]!;
-        const firstText = formatDocForEmbedding(firstChunk.text, firstChunk.title, embedModelUri);
-        const firstResult = await session.embed(firstText, { model });
+        const firstText = shouldFormat ? formatDocForEmbedding(firstChunk.text, firstChunk.title, effectiveModel) : firstChunk.text;
+        const firstResult = await llm.embed(firstText);
         if (!firstResult) {
           throw new Error("Failed to get embedding dimensions from first chunk");
         }
@@ -1502,7 +1503,6 @@ export async function generateEmbeddings(
       let batchChunkBytesProcessed = 0;
 
       for (let batchStart = 0; batchStart < batchChunks.length; batchStart += BATCH_SIZE) {
-        // Abort early if session has been invalidated (e.g. max duration exceeded)
         if (!session.isValid) {
           const remaining = batchChunks.length - batchStart;
           errors += remaining;
@@ -1510,7 +1510,6 @@ export async function generateEmbeddings(
           break;
         }
 
-        // Abort early if error rate is too high (>80% of processed chunks failed)
         const processed = chunksEmbedded + errors;
         if (processed >= BATCH_SIZE && errors > processed * 0.8) {
           const remaining = batchChunks.length - batchStart;
@@ -1521,15 +1520,17 @@ export async function generateEmbeddings(
 
         const batchEnd = Math.min(batchStart + BATCH_SIZE, batchChunks.length);
         const chunkBatch = batchChunks.slice(batchStart, batchEnd);
-        const texts = chunkBatch.map(chunk => formatDocForEmbedding(chunk.text, chunk.title, embedModelUri));
+        const texts = shouldFormat
+          ? chunkBatch.map(chunk => formatDocForEmbedding(chunk.text, chunk.title, effectiveModel))
+          : chunkBatch.map(chunk => chunk.text);
 
         try {
-          const embeddings = await session.embedBatch(texts, { model });
+          const embeddings = await llm.embedBatch(texts);
           for (let i = 0; i < chunkBatch.length; i++) {
             const chunk = chunkBatch[i]!;
             const embedding = embeddings[i];
             if (embedding) {
-              insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), model, now);
+              insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(embedding.embedding), effectiveModel, now);
               chunksEmbedded++;
             } else {
               errors++;
@@ -1537,18 +1538,16 @@ export async function generateEmbeddings(
             batchChunkBytesProcessed += chunk.bytes;
           }
         } catch {
-          // Batch failed — try individual embeddings as fallback
-          // But skip if session is already invalid (avoids N doomed retries)
           if (!session.isValid) {
             errors += chunkBatch.length;
             batchChunkBytesProcessed += chunkBatch.reduce((sum, c) => sum + c.bytes, 0);
           } else {
             for (const chunk of chunkBatch) {
               try {
-                const text = formatDocForEmbedding(chunk.text, chunk.title, embedModelUri);
-                const result = await session.embed(text, { model });
+                const text = shouldFormat ? formatDocForEmbedding(chunk.text, chunk.title, effectiveModel) : chunk.text;
+                const result = await llm.embed(text);
                 if (result) {
-                  insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), model, now);
+                  insertEmbedding(db, chunk.hash, chunk.seq, chunk.pos, new Float32Array(result.embedding), effectiveModel, now);
                   chunksEmbedded++;
                 } else {
                   errors++;
@@ -2274,9 +2273,10 @@ export async function chunkDocumentByTokens(
   windowTokens: number = CHUNK_WINDOW_TOKENS,
   filepath?: string,
   chunkStrategy: ChunkStrategy = "regex",
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  llmOverride?: LlamaCpp | CompositeLLM
 ): Promise<{ text: string; pos: number; tokens: number }[]> {
-  const llm = getDefaultLlamaCpp();
+  const llm = llmOverride ?? getDefaultLlamaCpp();
 
   // Use moderate chars/token estimate (prose ~4, code ~2, mixed ~3)
   // If chunks exceed limit, they'll be re-split with actual ratio
@@ -3186,12 +3186,16 @@ export async function searchVec(db: Database, query: string, model: string, limi
 // Embeddings
 // =============================================================================
 
-async function getEmbedding(text: string, model: string, isQuery: boolean, session?: ILLMSession, llmOverride?: LlamaCpp): Promise<number[] | null> {
-  // Format text using the appropriate prompt template
-  const formattedText = isQuery ? formatQueryForEmbedding(text, model) : formatDocForEmbedding(text, undefined, model);
+async function getEmbedding(text: string, _model: string, isQuery: boolean, session?: ILLMSession, llmOverride?: LlamaCpp | CompositeLLM): Promise<number[] | null> {
+  const llm = llmOverride ?? getDefaultLlamaCpp();
+  const effectiveModel = llm.embedModelName;
+  const shouldFormat = llm instanceof CompositeLLM ? llm.shouldFormatEmbeddingInput : (llm instanceof LlamaCpp ? llm.shouldFormatEmbeddingInput : true);
+  const formattedText = shouldFormat
+    ? (isQuery ? formatQueryForEmbedding(text, effectiveModel) : formatDocForEmbedding(text, undefined, effectiveModel))
+    : text;
   const result = session
-    ? await session.embed(formattedText, { model, isQuery })
-    : await (llmOverride ?? getDefaultLlamaCpp()).embed(formattedText, { model, isQuery });
+    ? await session.embed(formattedText, { isQuery })
+    : await llm.embed(formattedText, { isQuery });
   return result?.embedding || null;
 }
 
@@ -3255,7 +3259,7 @@ export function insertEmbedding(
 // Query expansion
 // =============================================================================
 
-export async function expandQuery(query: string, model: string = DEFAULT_QUERY_MODEL, db: Database, intent?: string, llmOverride?: LlamaCpp): Promise<ExpandedQuery[]> {
+export async function expandQuery(query: string, model: string = DEFAULT_QUERY_MODEL, db: Database, intent?: string, llmOverride?: LlamaCpp | CompositeLLM): Promise<ExpandedQuery[]> {
   // Check cache first — stored as JSON preserving types
   const cacheKey = getCacheKey("expandQuery", { query, model, ...(intent && { intent }) });
   const cached = getCachedResult(db, cacheKey);
@@ -3294,21 +3298,19 @@ export async function expandQuery(query: string, model: string = DEFAULT_QUERY_M
 // Reranking
 // =============================================================================
 
-export async function rerank(query: string, documents: { file: string; text: string }[], model: string = DEFAULT_RERANK_MODEL, db: Database, intent?: string, llmOverride?: LlamaCpp): Promise<{ file: string; score: number }[]> {
+export async function rerank(query: string, documents: { file: string; text: string }[], _model: string = DEFAULT_RERANK_MODEL, db: Database, intent?: string, llmOverride?: LlamaCpp | CompositeLLM): Promise<{ file: string; score: number }[]> {
+  const llm = llmOverride ?? getDefaultLlamaCpp();
+  const effectiveModel = llm.rerankModelName;
+
   // Prepend intent to rerank query so the reranker scores with domain context
   const rerankQuery = intent ? `${intent}\n\n${query}` : query;
 
   const cachedResults: Map<string, number> = new Map();
   const uncachedDocsByChunk: Map<string, RerankDocument> = new Map();
 
-  // Check cache for each document
-  // Cache key includes chunk text — different queries can select different chunks
-  // from the same file, and the reranker score depends on which chunk was sent.
-  // File path is excluded from the new cache key because the reranker score
-  // depends on the chunk content, not where it came from.
   for (const doc of documents) {
-    const cacheKey = getCacheKey("rerank", { query: rerankQuery, model, chunk: doc.text });
-    const legacyCacheKey = getCacheKey("rerank", { query, file: doc.file, model, chunk: doc.text });
+    const cacheKey = getCacheKey("rerank", { query: rerankQuery, model: effectiveModel, chunk: doc.text });
+    const legacyCacheKey = getCacheKey("rerank", { query, file: doc.file, model: effectiveModel, chunk: doc.text });
     const cached = getCachedResult(db, cacheKey) ?? getCachedResult(db, legacyCacheKey);
     if (cached !== null) {
       cachedResults.set(doc.text, parseFloat(cached));
@@ -3317,23 +3319,19 @@ export async function rerank(query: string, documents: { file: string; text: str
     }
   }
 
-  // Rerank uncached documents using LlamaCpp
   if (uncachedDocsByChunk.size > 0) {
-    const llm = llmOverride ?? getDefaultLlamaCpp();
     const uncachedDocs = [...uncachedDocsByChunk.values()];
-    const rerankResult = await llm.rerank(rerankQuery, uncachedDocs, { model });
+    const rerankResult = await llm.rerank(rerankQuery, uncachedDocs);
 
-    // Cache results by chunk text so identical chunks across files are scored once.
     const textByFile = new Map(uncachedDocs.map(d => [d.file, d.text]));
     for (const result of rerankResult.results) {
       const chunk = textByFile.get(result.file) || "";
-      const cacheKey = getCacheKey("rerank", { query: rerankQuery, model, chunk });
+      const cacheKey = getCacheKey("rerank", { query: rerankQuery, model: effectiveModel, chunk });
       setCachedResult(db, cacheKey, result.score.toString());
       cachedResults.set(chunk, result.score);
     }
   }
 
-  // Return all results sorted by score
   return documents
     .map(doc => ({ file: doc.file, score: cachedResults.get(doc.text) || 0 }))
     .sort((a, b) => b.score - a.score);
@@ -4088,7 +4086,10 @@ export async function hybridQuery(
 
     // Batch embed all vector queries in a single call
     const llm = getLlm(store);
-    const textsToEmbed = vecQueries.map(q => formatQueryForEmbedding(q.text, llm.embedModelName));
+    const shouldFormatEmbed = llm instanceof CompositeLLM ? llm.shouldFormatEmbeddingInput : (llm instanceof LlamaCpp ? llm.shouldFormatEmbeddingInput : true);
+    const textsToEmbed = shouldFormatEmbed
+      ? vecQueries.map(q => formatQueryForEmbedding(q.text, llm.embedModelName))
+      : vecQueries.map(q => q.text);
     hooks?.onEmbedStart?.(textsToEmbed.length);
     const embedStart = Date.now();
     const embeddings = await llm.embedBatch(textsToEmbed);
@@ -4471,7 +4472,10 @@ export async function structuredSearch(
     );
     if (vecSearches.length > 0) {
       const llm = getLlm(store);
-      const textsToEmbed = vecSearches.map(s => formatQueryForEmbedding(s.query, llm.embedModelName));
+      const shouldFormatEmbed = llm instanceof CompositeLLM ? llm.shouldFormatEmbeddingInput : (llm instanceof LlamaCpp ? llm.shouldFormatEmbeddingInput : true);
+      const textsToEmbed = shouldFormatEmbed
+        ? vecSearches.map(s => formatQueryForEmbedding(s.query, llm.embedModelName))
+        : vecSearches.map(s => s.query);
       hooks?.onEmbedStart?.(textsToEmbed.length);
       const embedStart = Date.now();
       const embeddings = await llm.embedBatch(textsToEmbed);

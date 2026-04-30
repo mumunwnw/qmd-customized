@@ -34,12 +34,29 @@ export interface Collection {
 }
 
 /**
- * Model configuration for embedding, reranking, and generation
+ * Remote model provider configuration
  */
+export type PresetProvider = "siliconflow";
+
+export interface RemoteModelConfig {
+  provider: "custom" | PresetProvider;
+  model: string;
+  apiBase?: string;
+  apiKey?: string;
+  dimensions?: number;
+}
+
+/**
+ * Model configuration for embedding, reranking, and generation.
+ * Supports both simple string (GGUF URI, backward compatible) and
+ * object config (for remote API providers).
+ */
+export type ModelConfig = string | RemoteModelConfig;
+
 export interface ModelsConfig {
-  embed?: string;
-  rerank?: string;
-  generate?: string;
+  embed?: ModelConfig;
+  rerank?: ModelConfig;
+  generate?: ModelConfig;
 }
 
 /**

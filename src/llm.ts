@@ -410,6 +410,16 @@ export type LlamaCppConfig = {
   rerankModel?: string;
   modelCacheDir?: string;
   /**
+   * Disable local embedding model (used when embedding is handled by a remote backend).
+   * Prevents loading the default GGUF embed model.
+   */
+  disableEmbed?: boolean;
+  /**
+   * Disable local rerank model (used when reranking is handled by a remote backend).
+   * Prevents loading the default GGUF rerank model.
+   */
+  disableRerank?: boolean;
+  /**
    * Context size used for query expansion generation contexts.
    * Default: 2048. Can also be set via QMD_EXPAND_CONTEXT_SIZE.
    */
@@ -500,10 +510,15 @@ export class LlamaCpp implements LLM {
   private disposed = false;
 
 
+  private readonly disableEmbed: boolean;
+  private readonly disableRerank: boolean;
+
   constructor(config: LlamaCppConfig = {}) {
-    this.embedModelUri = config.embedModel || process.env.QMD_EMBED_MODEL || DEFAULT_EMBED_MODEL;
+    this.disableEmbed = config.disableEmbed ?? false;
+    this.disableRerank = config.disableRerank ?? false;
+    this.embedModelUri = this.disableEmbed ? "" : (config.embedModel || process.env.QMD_EMBED_MODEL || DEFAULT_EMBED_MODEL);
     this.generateModelUri = config.generateModel || process.env.QMD_GENERATE_MODEL || DEFAULT_GENERATE_MODEL;
-    this.rerankModelUri = config.rerankModel || process.env.QMD_RERANK_MODEL || DEFAULT_RERANK_MODEL;
+    this.rerankModelUri = this.disableRerank ? "" : (config.rerankModel || process.env.QMD_RERANK_MODEL || DEFAULT_RERANK_MODEL);
     this.modelCacheDir = config.modelCacheDir || MODEL_CACHE_DIR;
     this.expandContextSize = resolveExpandContextSize(config.expandContextSize);
     this.inactivityTimeoutMs = config.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
@@ -512,6 +527,14 @@ export class LlamaCpp implements LLM {
 
   get embedModelName(): string {
     return this.embedModelUri;
+  }
+
+  get shouldFormatEmbeddingInput(): boolean {
+    return !this.disableEmbed;
+  }
+
+  get rerankModelName(): string {
+    return this.rerankModelUri;
   }
 
   /**
@@ -670,6 +693,9 @@ export class LlamaCpp implements LLM {
    * Load embedding model (lazy)
    */
   private async ensureEmbedModel(): Promise<LlamaModel> {
+    if (this.disableEmbed) {
+      throw new Error("Local embedding model is disabled (remote backend configured). Call ensureGenerateModel() instead for tokenization.");
+    }
     if (this.embedModel) {
       return this.embedModel;
     }
@@ -682,7 +708,6 @@ export class LlamaCpp implements LLM {
       const modelPath = await this.resolveModel(this.embedModelUri);
       const model = await llama.loadModel({ modelPath });
       this.embedModel = model;
-      // Model loading counts as activity - ping to keep alive
       this.touchActivity();
       return model;
     })();
@@ -690,7 +715,6 @@ export class LlamaCpp implements LLM {
     try {
       return await this.embedModelLoadPromise;
     } finally {
-      // Keep the resolved model cached; clear only the in-flight promise.
       this.embedModelLoadPromise = null;
     }
   }
@@ -819,6 +843,9 @@ export class LlamaCpp implements LLM {
    * Load rerank model (lazy)
    */
   private async ensureRerankModel(): Promise<LlamaModel> {
+    if (this.disableRerank) {
+      throw new Error("Local rerank model is disabled (remote backend configured).");
+    }
     if (this.rerankModel) {
       return this.rerankModel;
     }
@@ -831,7 +858,6 @@ export class LlamaCpp implements LLM {
       const modelPath = await this.resolveModel(this.rerankModelUri);
       const model = await llama.loadModel({ modelPath });
       this.rerankModel = model;
-      // Model loading counts as activity - ping to keep alive
       this.touchActivity();
       return model;
     })();
@@ -910,25 +936,27 @@ export class LlamaCpp implements LLM {
    * Returns tokenizer tokens (opaque type from node-llama-cpp)
    */
   async tokenize(text: string): Promise<readonly LlamaToken[]> {
-    await this.ensureEmbedContext();  // Ensure model is loaded
+    if (this.disableEmbed) {
+      const model = await this.ensureGenerateModel();
+      return model.tokenize(text);
+    }
+    await this.ensureEmbedContext();
     if (!this.embedModel) {
       throw new Error("Embed model not loaded");
     }
     return this.embedModel.tokenize(text);
   }
 
-  /**
-   * Count tokens in text using the embedding model's tokenizer
-   */
   async countTokens(text: string): Promise<number> {
     const tokens = await this.tokenize(text);
     return tokens.length;
   }
 
-  /**
-   * Detokenize token IDs back to text
-   */
   async detokenize(tokens: readonly LlamaToken[]): Promise<string> {
+    if (this.disableEmbed) {
+      const model = await this.ensureGenerateModel();
+      return model.detokenize(tokens);
+    }
     await this.ensureEmbedContext();
     if (!this.embedModel) {
       throw new Error("Embed model not loaded");
@@ -973,6 +1001,9 @@ export class LlamaCpp implements LLM {
   }
 
   async embed(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult | null> {
+    if (this.disableEmbed) {
+      throw new Error("Local embedding is disabled (remote backend is configured). Set QMD_EMBED_PROVIDER=local to use local embedding.");
+    }
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
 
@@ -1002,6 +1033,9 @@ export class LlamaCpp implements LLM {
    * Uses Promise.all for parallel embedding - node-llama-cpp handles batching internally
    */
   async embedBatch(texts: string[], options: EmbedOptions = {}): Promise<(EmbeddingResult | null)[]> {
+    if (this.disableEmbed) {
+      throw new Error("Local embedding is disabled (remote backend is configured). Set QMD_EMBED_PROVIDER=local to use local embedding.");
+    }
     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
@@ -1228,6 +1262,9 @@ export class LlamaCpp implements LLM {
     documents: RerankDocument[],
     options: RerankOptions = {}
   ): Promise<RerankResult> {
+    if (this.disableRerank) {
+      throw new Error("Local reranking is disabled (remote backend is configured). Set QMD_RERANK_PROVIDER=local to use local reranking.");
+    }
     if (this._ciMode) throw new Error("LLM operations are disabled in CI (set CI=true)");
     // Ping activity at start to keep models alive during this operation
     this.touchActivity();
@@ -1395,11 +1432,13 @@ export class LlamaCpp implements LLM {
  */
 class LLMSessionManager {
   private llm: LlamaCpp;
+  private fullLlm: LlamaCpp | CompositeLLM;
   private _activeSessionCount = 0;
   private _inFlightOperations = 0;
 
-  constructor(llm: LlamaCpp) {
+  constructor(llm: LlamaCpp, fullLlm?: LlamaCpp | CompositeLLM) {
     this.llm = llm;
+    this.fullLlm = fullLlm ?? llm;
   }
 
   get activeSessionCount(): number {
@@ -1436,6 +1475,10 @@ class LLMSessionManager {
 
   getLlamaCpp(): LlamaCpp {
     return this.llm;
+  }
+
+  getFullLlm(): LlamaCpp | CompositeLLM {
+    return this.fullLlm;
   }
 }
 
@@ -1537,18 +1580,18 @@ class LLMSession implements ILLMSession {
   }
 
   async embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null> {
-    return this.withOperation(() => this.manager.getLlamaCpp().embed(text, options));
+    return this.withOperation(() => this.manager.getFullLlm().embed(text, options));
   }
 
   async embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
-    return this.withOperation(() => this.manager.getLlamaCpp().embedBatch(texts, options));
+    return this.withOperation(() => this.manager.getFullLlm().embedBatch(texts, options));
   }
 
   async expandQuery(
     query: string,
     options?: { context?: string; includeLexical?: boolean }
   ): Promise<Queryable[]> {
-    return this.withOperation(() => this.manager.getLlamaCpp().expandQuery(query, options));
+    return this.withOperation(() => this.manager.getFullLlm().expandQuery(query, options));
   }
 
   async rerank(
@@ -1556,7 +1599,7 @@ class LLMSession implements ILLMSession {
     documents: RerankDocument[],
     options?: RerankOptions
   ): Promise<RerankResult> {
-    return this.withOperation(() => this.manager.getLlamaCpp().rerank(query, documents, options));
+    return this.withOperation(() => this.manager.getFullLlm().rerank(query, documents, options));
   }
 }
 
@@ -1568,8 +1611,9 @@ let defaultSessionManager: LLMSessionManager | null = null;
  */
 function getSessionManager(): LLMSessionManager {
   const llm = getDefaultLlamaCpp();
-  if (!defaultSessionManager || defaultSessionManager.getLlamaCpp() !== llm) {
-    defaultSessionManager = new LLMSessionManager(llm);
+  const localLlamaCpp = llm instanceof CompositeLLM ? llm.getLocalLlamaCpp() : llm;
+  if (!defaultSessionManager || defaultSessionManager.getLlamaCpp() !== localLlamaCpp) {
+    defaultSessionManager = new LLMSessionManager(localLlamaCpp, llm);
   }
   return defaultSessionManager;
 }
@@ -1607,11 +1651,12 @@ export async function withLLMSession<T>(
  * Unlike withLLMSession, this does not use the global singleton.
  */
 export async function withLLMSessionForLlm<T>(
-  llm: LlamaCpp,
+  llm: LlamaCpp | CompositeLLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
-  const manager = new LLMSessionManager(llm);
+  const localLlamaCpp = llm instanceof CompositeLLM ? llm.getLocalLlamaCpp() : llm;
+  const manager = new LLMSessionManager(localLlamaCpp, llm);
   const session = new LLMSession(manager, options);
 
   try {
@@ -1634,22 +1679,22 @@ export function canUnloadLLM(): boolean {
 // Singleton for default LlamaCpp instance
 // =============================================================================
 
-let defaultLlamaCpp: LlamaCpp | null = null;
+let defaultLlamaCpp: LlamaCpp | CompositeLLM | null = null;
 
 /**
- * Get the default LlamaCpp instance (creates one if needed)
+ * Get the default LLM instance (creates one if needed, respecting env vars)
  */
-export function getDefaultLlamaCpp(): LlamaCpp {
+export function getDefaultLlamaCpp(): LlamaCpp | CompositeLLM {
   if (!defaultLlamaCpp) {
-    defaultLlamaCpp = new LlamaCpp();
+    defaultLlamaCpp = createLLM();
   }
   return defaultLlamaCpp;
 }
 
 /**
- * Set a custom default LlamaCpp instance (useful for testing)
+ * Set a custom default LLM instance (useful for testing or remote config)
  */
-export function setDefaultLlamaCpp(llm: LlamaCpp | null): void {
+export function setDefaultLlamaCpp(llm: LlamaCpp | CompositeLLM | null): void {
   defaultLlamaCpp = llm;
 }
 
@@ -1662,4 +1707,325 @@ export async function disposeDefaultLlamaCpp(): Promise<void> {
     await defaultLlamaCpp.dispose();
     defaultLlamaCpp = null;
   }
+}
+
+// =============================================================================
+// CompositeLLM - Delegates embed/rerank to remote or local backends
+// =============================================================================
+
+import { RemoteLLM, type RemoteLLMConfig } from "./remote-llm.js";
+import type { ModelConfig, RemoteModelConfig as YamlRemoteModelConfig } from "./collections.js";
+
+/**
+ * Composite LLM that delegates embedding and reranking to either
+ * a local LlamaCpp backend or a remote API backend based on configuration.
+ * Generation and query expansion always use the local LlamaCpp backend
+ * (they depend on GGUF grammar constraints).
+ */
+export class CompositeLLM implements LLM {
+  private local: LlamaCpp;
+  private remote: RemoteLLM | null;
+  private useRemoteEmbed: boolean;
+  private useRemoteRerank: boolean;
+
+  constructor(local: LlamaCpp, remote: RemoteLLM | null, options: { useRemoteEmbed?: boolean; useRemoteRerank?: boolean } = {}) {
+    this.local = local;
+    this.remote = remote;
+    this.useRemoteEmbed = options.useRemoteEmbed ?? false;
+    this.useRemoteRerank = options.useRemoteRerank ?? false;
+  }
+
+  get embedModelName(): string {
+    if (this.useRemoteEmbed && this.remote?.hasEmbedding()) {
+      return this.remote.embedModelName;
+    }
+    return this.local.embedModelName;
+  }
+
+  get shouldFormatEmbeddingInput(): boolean {
+    if (this.useRemoteEmbed && this.remote?.hasEmbedding()) {
+      return false;
+    }
+    return this.local.shouldFormatEmbeddingInput;
+  }
+
+  get rerankModelName(): string {
+    if (this.useRemoteRerank && this.remote?.hasReranking()) {
+      return this.remote.rerankModelName;
+    }
+    return this.local.rerankModelName;
+  }
+
+  async embed(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult | null> {
+    if (this.useRemoteEmbed && this.remote?.hasEmbedding()) {
+      return this.remote.embed(text, options);
+    }
+    return this.local.embed(text, options);
+  }
+
+  async embedBatch(texts: string[], options: EmbedOptions = {}): Promise<(EmbeddingResult | null)[]> {
+    if (this.useRemoteEmbed && this.remote?.hasEmbedding()) {
+      return this.remote.embedBatch(texts, options);
+    }
+    return this.local.embedBatch(texts, options);
+  }
+
+  async generate(prompt: string, options: GenerateOptions = {}): Promise<GenerateResult | null> {
+    return this.local.generate(prompt, options);
+  }
+
+  async modelExists(model: string): Promise<ModelInfo> {
+    return this.local.modelExists(model);
+  }
+
+  async expandQuery(query: string, options?: { context?: string; includeLexical?: boolean; intent?: string }): Promise<Queryable[]> {
+    return this.local.expandQuery(query, options);
+  }
+
+  async rerank(query: string, documents: RerankDocument[], options: RerankOptions = {}): Promise<RerankResult> {
+    if (this.useRemoteRerank && this.remote?.hasReranking()) {
+      return this.remote.rerank(query, documents, options);
+    }
+    return this.local.rerank(query, documents, options);
+  }
+
+  async getDeviceInfo(options?: { allowBuild?: boolean }): Promise<{
+    gpu: string | false;
+    gpuOffloading: boolean;
+    gpuDevices: string[];
+    vram?: { total: number; used: number; free: number };
+    cpuCores: number;
+  }> {
+    return this.local.getDeviceInfo(options);
+  }
+
+  async dispose(): Promise<void> {
+    await this.local.dispose();
+    await this.remote?.dispose();
+  }
+
+  getLocalLlamaCpp(): LlamaCpp {
+    return this.local;
+  }
+
+  async tokenize(text: string): Promise<readonly LlamaToken[]> {
+    return this.local.tokenize(text);
+  }
+
+  async detokenize(tokens: readonly LlamaToken[]): Promise<string> {
+    return this.local.detokenize(tokens);
+  }
+}
+
+// =============================================================================
+// createLLM Factory - Creates the appropriate LLM based on configuration
+// =============================================================================
+
+// =============================================================================
+// Provider Presets - Pre-configured remote API providers
+// =============================================================================
+
+import type { PresetProvider } from "./collections.js";
+
+interface ProviderPreset {
+  embedApiBase: string;
+  rerankApiBase: string;
+  defaultEmbedModel: string;
+  defaultEmbedDimensions: number;
+  defaultRerankModel: string;
+}
+
+const PROVIDER_PRESETS: Record<PresetProvider, ProviderPreset> = {
+  siliconflow: {
+    embedApiBase: "https://api.siliconflow.cn/v1",
+    rerankApiBase: "https://api.siliconflow.cn/v1",
+    defaultEmbedModel: "BAAI/bge-m3",
+    defaultEmbedDimensions: 1024,
+    defaultRerankModel: "BAAI/bge-reranker-v2-m3",
+  },
+};
+
+function isPresetProvider(value: string | undefined): value is PresetProvider {
+  return !!value && value in PROVIDER_PRESETS;
+}
+
+function resolveProviderFromConfig(yamlConfig: ModelConfig | undefined): string | undefined {
+  if (yamlConfig && typeof yamlConfig === "object") {
+    return yamlConfig.provider;
+  }
+  return undefined;
+}
+
+// =============================================================================
+// createLLM Factory - Creates the appropriate LLM based on configuration
+// =============================================================================
+
+function resolveModelConfig(
+  yamlConfig: ModelConfig | undefined,
+  envProvider: string | undefined,
+  envModel: string | undefined,
+  envApiBase: string | undefined,
+  envApiKey: string | undefined,
+  defaultModel: string
+): { provider: "local" | "remote"; model: string; apiBase?: string; apiKey?: string; dimensions?: number } {
+  const effectiveProvider = envProvider ?? resolveProviderFromConfig(yamlConfig);
+
+  if (isPresetProvider(effectiveProvider)) {
+    const preset = PROVIDER_PRESETS[effectiveProvider];
+    const isEmbed = defaultModel === DEFAULT_EMBED_MODEL;
+    const isRerank = defaultModel === DEFAULT_RERANK_MODEL;
+    const obj = typeof yamlConfig === "object" ? yamlConfig : undefined;
+    const resolvedModel = envModel ?? obj?.model ?? (isEmbed ? preset.defaultEmbedModel : isRerank ? preset.defaultRerankModel : defaultModel);
+    return {
+      provider: "remote",
+      model: resolvedModel,
+      apiBase: envApiBase ?? obj?.apiBase ?? (isEmbed ? preset.embedApiBase : isRerank ? preset.rerankApiBase : preset.embedApiBase),
+      apiKey: envApiKey ?? obj?.apiKey,
+      dimensions: obj?.dimensions ?? (isEmbed ? preset.defaultEmbedDimensions : undefined),
+    };
+  }
+
+  if (effectiveProvider === "custom" || (yamlConfig && typeof yamlConfig === "object" && yamlConfig.provider === "custom")) {
+    const obj = typeof yamlConfig === "object" ? yamlConfig : undefined;
+    return {
+      provider: "remote",
+      model: envModel ?? obj?.model ?? defaultModel,
+      apiBase: envApiBase ?? obj?.apiBase ?? "",
+      apiKey: envApiKey ?? obj?.apiKey,
+      dimensions: obj?.dimensions,
+    };
+  }
+
+  if (typeof yamlConfig === "string" && yamlConfig) {
+    return { provider: "local", model: yamlConfig };
+  }
+
+  if (envModel) {
+    return { provider: "local", model: envModel };
+  }
+
+  return { provider: "local", model: defaultModel };
+}
+
+export interface CreateLLMOptions {
+  models?: {
+    embed?: ModelConfig;
+    rerank?: ModelConfig;
+    generate?: ModelConfig;
+  };
+  llamaCppOptions?: Partial<LlamaCppConfig>;
+}
+
+export function createLLM(options: CreateLLMOptions = {}): LlamaCpp | CompositeLLM {
+  const embedConfig = resolveModelConfig(
+    options.models?.embed,
+    process.env.QMD_EMBED_PROVIDER,
+    process.env.QMD_EMBED_MODEL,
+    process.env.QMD_EMBED_API_BASE,
+    process.env.QMD_EMBED_API_KEY,
+    DEFAULT_EMBED_MODEL
+  );
+
+  const rerankConfig = resolveModelConfig(
+    options.models?.rerank,
+    process.env.QMD_RERANK_PROVIDER,
+    process.env.QMD_RERANK_MODEL,
+    process.env.QMD_RERANK_API_BASE,
+    process.env.QMD_RERANK_API_KEY,
+    DEFAULT_RERANK_MODEL
+  );
+
+  const generateConfig = resolveModelConfig(
+    options.models?.generate,
+    undefined,
+    process.env.QMD_GENERATE_MODEL,
+    undefined,
+    undefined,
+    DEFAULT_GENERATE_MODEL
+  );
+
+  const useRemoteEmbed = embedConfig.provider === "remote";
+  const useRemoteRerank = rerankConfig.provider === "remote";
+
+  const localLlamaCpp = new LlamaCpp({
+    embedModel: useRemoteEmbed ? undefined : embedConfig.model,
+    generateModel: generateConfig.model,
+    rerankModel: useRemoteRerank ? undefined : rerankConfig.model,
+    disableEmbed: useRemoteEmbed,
+    disableRerank: useRemoteRerank,
+    ...options.llamaCppOptions,
+  });
+
+  if (!useRemoteEmbed && !useRemoteRerank) {
+    return localLlamaCpp;
+  }
+
+  const remoteConfig: RemoteLLMConfig = {};
+  if (useRemoteEmbed) {
+    if (!embedConfig.apiBase) {
+      throw new Error(
+        "Remote embedding requires QMD_EMBED_API_BASE env var or models.embed.apiBase in YAML config.\n" +
+        "Examples:\n" +
+        "  Preset provider:  QMD_EMBED_PROVIDER=siliconflow QMD_EMBED_API_KEY=sk-...\n" +
+        "  Custom endpoint:  QMD_EMBED_API_BASE=https://api.openai.com/v1 QMD_EMBED_API_KEY=sk-... QMD_EMBED_PROVIDER=custom QMD_EMBED_MODEL=text-embedding-3-small\n" +
+        "  YAML config (~/.config/qmd/index.yml):\n" +
+        "    models:\n" +
+        "      embed:\n" +
+        "        provider: siliconflow\n" +
+        "        apiKey: sk-...\n" +
+        "      # or:\n" +
+        "      embed:\n" +
+        "        provider: custom\n" +
+        "        apiBase: https://api.openai.com/v1\n" +
+        "        apiKey: sk-...\n" +
+        "        model: text-embedding-3-small"
+      );
+    }
+    remoteConfig.embed = {
+      apiBase: embedConfig.apiBase,
+      apiKey: embedConfig.apiKey,
+      model: embedConfig.model,
+      dimensions: embedConfig.dimensions,
+    };
+  }
+  if (useRemoteRerank) {
+    if (!rerankConfig.apiBase) {
+      throw new Error(
+        "Remote reranking requires QMD_RERANK_API_BASE env var or models.rerank.apiBase in YAML config.\n" +
+        "Examples:\n" +
+        "  Preset provider:  QMD_RERANK_PROVIDER=siliconflow QMD_RERANK_API_KEY=sk-...\n" +
+        "  Custom endpoint:  QMD_RERANK_API_BASE=https://api.jina.ai/v1 QMD_RERANK_API_KEY=jina_... QMD_RERANK_PROVIDER=custom QMD_RERANK_MODEL=jina-reranker-v2-base-multilingual\n" +
+        "  YAML config (~/.config/qmd/index.yml):\n" +
+        "    models:\n" +
+        "      rerank:\n" +
+        "        provider: siliconflow\n" +
+        "        apiKey: sk-...\n" +
+        "      # or:\n" +
+        "      rerank:\n" +
+        "        provider: custom\n" +
+        "        apiBase: https://api.jina.ai/v1\n" +
+        "        apiKey: jina_...\n" +
+        "        model: jina-reranker-v2-base-multilingual"
+      );
+    }
+    remoteConfig.rerank = {
+      apiBase: rerankConfig.apiBase,
+      apiKey: rerankConfig.apiKey,
+      model: rerankConfig.model,
+    };
+  }
+
+  const remote = new RemoteLLM(remoteConfig);
+  return new CompositeLLM(localLlamaCpp, remote, { useRemoteEmbed, useRemoteRerank });
+}
+
+/**
+ * Get the LlamaCpp instance from a CompositeLLM or return the LlamaCpp directly.
+ * Used by store.ts which needs the LlamaCpp-specific methods.
+ */
+export function getLocalLlamaCpp(llm: LlamaCpp | CompositeLLM): LlamaCpp {
+  if (llm instanceof CompositeLLM) {
+    return llm.getLocalLlamaCpp();
+  }
+  return llm;
 }
